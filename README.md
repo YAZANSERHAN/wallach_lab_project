@@ -76,7 +76,21 @@ Safety: all channels start off at power-up, and each channel turns itself off af
 
 ## Measurements
 
-Breadboard measurements, single channel, before the RC filter was added. See `docs/images/scope/`.
+### PCB (final board, with the RC filter)
+
+One channel, powered from the 12.7 V battery, measured at the speaker output on a Tektronix TDS 1001. All readings are clean sines with no clipping.
+
+| Frequency | Peak-to-peak |
+| --- | --- |
+| 20 Hz | 9.04 V |
+| 1 kHz | 9.00 V |
+| 15 kHz | 6.00 V / 7.40 V (two readings) |
+
+More frequencies will be added. Details in Section 9 of the report.
+
+### Breadboard (before the RC filter)
+
+Single channel prototype. See `docs/images/scope/`.
 
 | Frequency | Peak-to-peak |
 | --- | --- |
@@ -84,5 +98,3 @@ Breadboard measurements, single channel, before the RC filter was added. See `do
 | 1 kHz | 6.80 V |
 | 2 kHz | 8.40 V (uncertain scope reading) |
 | 15 kHz | 5.28 V |
-
-PCB results with the RC filter (one channel, 12.7 V battery): 9.04 Vpp at 20 Hz, 9.00 Vpp at 1 kHz, 6.00 to 7.40 Vpp at 15 kHz, all clean sines. Details in Section 9 of the report.
