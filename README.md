@@ -85,4 +85,4 @@ Breadboard measurements, single channel, before the RC filter was added. See `do
 | 2 kHz | 8.40 V (uncertain scope reading) |
 | 15 kHz | 5.28 V |
 
-PCB results with the RC filter are in Section 8 of the report.
+PCB results with the RC filter (one channel, 12.7 V battery): 9.04 Vpp at 20 Hz, 9.00 Vpp at 1 kHz, 6.00 to 7.40 Vpp at 15 kHz, all clean sines. Details in Section 9 of the report.
