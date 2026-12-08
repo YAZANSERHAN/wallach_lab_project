@@ -59,7 +59,7 @@ Safety: all channels start off at power-up, and each channel turns itself off af
 | R1, C7 (per channel) | 1 kΩ, 47 nF | RC reconstruction filter, corner about 3.4 kHz |
 | 74HC4066 | 3.3 V supply | Analog switch per channel |
 | C1, P1 | 1 µF, 10 kΩ pot | Input coupling and level |
-| LM386N-1 | Gain 20 | Power amplifier |
+| LM386N-4 | Gain 20 | Power amplifier |
 | C6 | 22 µF | Bypass on LM386 pin 7 |
 | R3, C5 | 10 Ω, 47 nF | Zobel network |
 | C4 | 220 µF | Output coupling to the speaker |
