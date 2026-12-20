@@ -1,9 +1,13 @@
 /*
  * Grand Central M4 - 4 Speaker PCB (74HC4066 + 4x LM386N-4)
+ * Yazan Sarhan, Project A, Technion ECE
  * ---------------------------------------------------------
- * Same signal engine as the tested single_speaker.ino (now 384 kHz,
- * 1024-pt sine table, direct DAC writes). The same stimulus is
- * written to BOTH DACs; the 4066 picks which speakers hear it.
+ * Two independent signal generators, one per DAC:
+ *   A0 feeds ch1 (SPKR) and ch4 (SPKR3)
+ *   A1 feeds ch2 (SPKR1) and ch3 (SPKR2)
+ * Each DAC has its own stimulus, frequency, amplitude, pulse, burst
+ * and play-time settings. The 4066 picks which speakers hear them.
+ * 384 kHz sample rate, 1024-pt sine table with linear interpolation.
  *
  * Board routing (from the schematic):
  *   A0 -> 1k/47n -> INPUT1 -> switch A (ctrl CNTRL1) -> U1 -> SPKR
@@ -12,36 +16,62 @@
  *                          -> switch C (ctrl CNTRL3) -> U2 -> SPKR2
  *   4066 pin 14 -> 3.3V, pin 7 -> GND
  *
- * Channel numbers below follow CNTRL1..4.
- * CHECK CTRL_PINS against your PCB traces before first power-up.
- *
  * Serial (115200 baud, newline):
- *   s0 s1 s2      select stimulus (sine / noise / noise pulse)
+ *   t0 / t1 / tb  choose which DAC the next settings go to
+ *                 (t0 = A0, t1 = A1, tb = both; default both)
+ *   s0 s1 s2      stimulus (sine / noise / noise pulse)
  *   f<Hz>         sine frequency        (10..20000, default 1000)
- *   a<0..1>       sine amplitude        (default: set by f, see auto)
- *   auto1 / auto0 automatic max clean amplitude per frequency on / off (default on)
+ *                 also sets the sine amplitude from the table below (auto)
+ *   a<0..1>       sine amplitude        (overrides the auto value)
+ *   auto1 / auto0 auto amplitude per frequency on / off (default on)
  *   n<0..1>       noise amplitude       (default 0.3)
- *   p<ms>         pulse ON  time in ms  (default 50)
- *   r<ms>         pulse period in ms    (default 500)
+ *   p<ms>         burst length          (default 50)
+ *   r<ms>         burst period          (default 500)
+ *                 = time from the START of one burst to the START of the next
+ *   b<N>          number of bursts in s2, then silence (0 = forever)
+ *   d<ms>         play time for s0 / s1, then silence (0 = forever)
  *   on1..on4      close that channel's switch
  *   off1..off4    open that channel's switch
  *   on            all 4 ON
  *   off / stop    all 4 OFF
- *   ?             show settings
+ *   ?             show settings of both DACs
  *
- * All channels start OFF. Each channel auto-opens after 60 s ON.
+ *   Replay: s, b, d restart the timing of the selected DAC(s).
+ *   on1/on4 restart A0, on2/on3 restart A1, on restarts both.
+ *   When a timed play ends, the board prints "done A0: ..." or "done A1: ...".
+ *
+ * All channels start OFF. Each channel turns itself off after 60 s on (safety).
  */
 
 #include <Arduino.h>
 
-const uint32_t SAMPLE_RATE = 384000;
-// TC3 divides 120 MHz by an integer, so the real rate is 120 MHz / (120 MHz / SAMPLE_RATE)
+const uint32_t SAMPLE_RATE = 384000;   // 192000 also works (clean up to 15 kHz)
+// actual TC3 rate (120 MHz / integer divider)
 const double SAMPLE_RATE_REAL = 120000000.0 / (double)(120000000UL / SAMPLE_RATE);
+
+// ---- default sine amplitude per frequency ----
+// Max clean amplitude, measured with all pots at max, 384 kHz.
+// Between two points the lower value is used. Re-measure if a pot is moved.
+const uint8_t AMP_N = 15;
+const float ampFreq[AMP_N] = {   10,   20,    50,  100,  300,  500, 1000, 3000, 5000, 7000, 8000, 9000, 10000, 15000, 20000 };
+const float ampMax [AMP_N] = { 0.30, 0.22, 0.175, 0.17, 0.17, 0.17, 0.17, 0.21, 0.28, 0.36, 0.40, 0.45,  0.48,  0.70,  0.80 };
+bool autoAmp = true;
+
+float maxAmpAt(float f){
+  if(f <= ampFreq[0]) return ampMax[0];
+  if(f >= ampFreq[AMP_N-1]) return ampMax[AMP_N-1];
+  for(uint8_t i=1;i<AMP_N;i++){
+    if(f == ampFreq[i]) return ampMax[i];
+    if(f <  ampFreq[i]) return min(ampMax[i-1], ampMax[i]);
+  }
+  return ampMax[AMP_N-1];
+}
 
 // ---- 74HC4066 switch control ----
 // Index 0..3 = CNTRL1..CNTRL4 (switch A, B, C, D)
-const uint8_t       CTRL_PINS[4] = {2, 3, 4, 5};   // CHECK against PCB
+const uint8_t       CTRL_PINS[4] = {2, 3, 4, 5};
 const char*         CH_NAME[4]   = {"SPKR (A0)", "SPKR1 (A1)", "SPKR2 (A1)", "SPKR3 (A0)"};
+const uint8_t       CH_DAC[4]    = {0, 1, 1, 0};   // which DAC feeds each channel
 const unsigned long MAX_ON_MS    = 60000UL;        // 60 s safety auto-stop
 bool                chOn[4]      = {false, false, false, false};
 unsigned long       chOnTime[4]  = {0, 0, 0, 0};
@@ -52,14 +82,24 @@ void setCh(uint8_t i, bool on){
   Serial.print("ch"); Serial.print(i+1); Serial.print(" ");
   Serial.print(CH_NAME[i]); Serial.println(on ? " ON" : " OFF");
 }
-void setAll(bool on){ for(uint8_t i=0;i<4;i++) setCh(i, on); }
 
-volatile uint8_t  stimulus    = 0;
-volatile int32_t  sineAmpQ15  = (int32_t)(0.5*32768);
-volatile int32_t  noiseAmpQ15 = (int32_t)(0.3*32768);
-volatile uint32_t phaseAcc=0, phaseInc=0;
-volatile uint32_t rng=0x1234ABCD;
-volatile uint32_t pulseOnSamples=0, pulsePerSamples=0, pulseCtr=0;
+// ---- one signal generator per DAC ----
+struct Gen {
+  volatile uint8_t  stimulus;
+  volatile int32_t  sineAmpQ15, noiseAmpQ15;
+  volatile uint32_t phaseAcc, phaseInc;
+  volatile uint32_t rng;
+  volatile uint32_t pulseOnSamples, pulsePerSamples, pulseCtr;
+  volatile uint32_t burstMax, burstDone;
+  volatile bool     burstFinished;
+  volatile uint32_t playSamples, playCtr;
+  volatile bool     playFinished;
+  volatile bool     restartReq;
+  // display values and "done" reporting (main loop only)
+  float fFreq, fSine, fNoise, fPon, fPer, fPlay;
+  bool  burstReported, playReported;
+};
+Gen g[2];
 
 const uint16_t sineTable[1024] = {
   2048,2059,2071,2082,2093,2105,2116,2127,2138,2150,2161,2172,2184,2195,2206,2217,
@@ -129,44 +169,74 @@ const uint16_t sineTable[1024] = {
 };
 const uint8_t SH=32-10; const uint16_t MASK=1023;
 
-static inline uint32_t xs(){ uint32_t x=rng; x^=x<<13; x^=x>>17; x^=x<<5; rng=x; return x; }
+// which DACs the next settings apply to (bit0 = A0, bit1 = A1)
+uint8_t target = 3;
 
-float fFreq=1000,fSine=0.5,fNoise=0.3,fPon=50,fPer=500;
-
-// ---- default amplitude per frequency ----
-// Highest clean amplitude measured at the speaker output (scope, all four
-// volume pots at max, 384 kHz; one table fits all four channels).
-// Between two measured points the lower of the
-// two values is used, so a frequency that was not measured can never clip
-// (it may come out a little quieter). Valid only with the pots at max: if a
-// pot is moved, measure again and update this table.
-const uint8_t AMP_N = 15;
-const float ampFreq[AMP_N] = {   10,   20,   50,  100,  300,  500, 1000, 3000, 5000, 7000, 8000, 9000, 10000, 15000, 20000 };
-const float ampMax [AMP_N] = { 0.30, 0.22, 0.175, 0.17, 0.17, 0.17, 0.17, 0.21, 0.28, 0.36, 0.40, 0.45,  0.48,  0.70,  0.80 };
-bool autoAmp = true;        // f also sets the amplitude, and a is capped at this value
-
-float maxAmpAt(float f){
-  if(f <= ampFreq[0]) return ampMax[0];
-  if(f >= ampFreq[AMP_N-1]) return ampMax[AMP_N-1];
-  for(uint8_t i=1;i<AMP_N;i++){
-    if(f == ampFreq[i]) return ampMax[i];
-    if(f <  ampFreq[i]) return min(ampMax[i-1], ampMax[i]);
-  }
-  return ampMax[AMP_N-1];
+void restartGen(uint8_t k){
+  g[k].burstReported=false; g[k].playReported=false;
+  g[k].restartReq=true;                 // the ISR does the reset on its next sample
 }
+void restartTargets(){ for(uint8_t k=0;k<2;k++) if(target&(1<<k)) restartGen(k); }
 
-void setSine(float a){ if(a<0)a=0; if(a>1)a=1; fSine=a; sineAmpQ15=(int32_t)(a*32768.0); }
-void setFreq(float f){ if(f<10)f=10; if(f>20000)f=20000; fFreq=f;
-  phaseInc=(uint32_t)(((double)f*4294967296.0)/SAMPLE_RATE_REAL+0.5);
-  if(autoAmp) setSine(maxAmpAt(f)); }
-void setNoise(float a){ if(a<0)a=0; if(a>1)a=1; fNoise=a; noiseAmpQ15=(int32_t)(a*32768.0); }
-void setPon(float ms){ if(ms<1)ms=1; fPon=ms; pulseOnSamples=(uint32_t)((uint64_t)ms*SAMPLE_RATE/1000ULL); }
-void setPer(float ms){ if(ms<1)ms=1; fPer=ms; pulsePerSamples=(uint32_t)((uint64_t)ms*SAMPLE_RATE/1000ULL); }
+void setSine(uint8_t k,float a){ if(a<0)a=0; if(a>1)a=1; g[k].fSine=a; g[k].sineAmpQ15=(int32_t)(a*32768.0); }
+void setFreq(uint8_t k,float f){ if(f<10)f=10; if(f>20000)f=20000; g[k].fFreq=f;
+  g[k].phaseInc=(uint32_t)(((double)f*4294967296.0)/SAMPLE_RATE_REAL+0.5);
+  if(autoAmp) setSine(k, maxAmpAt(f)); }
+void setNoise(uint8_t k,float a){ if(a<0)a=0; if(a>1)a=1; g[k].fNoise=a; g[k].noiseAmpQ15=(int32_t)(a*32768.0); }
+void setPon(uint8_t k,float ms){ if(ms<1)ms=1; g[k].fPon=ms; g[k].pulseOnSamples=(uint32_t)((uint64_t)ms*SAMPLE_RATE/1000ULL); }
+void setPer(uint8_t k,float ms){ if(ms<1)ms=1; g[k].fPer=ms; g[k].pulsePerSamples=(uint32_t)((uint64_t)ms*SAMPLE_RATE/1000ULL); }
+void setBursts(uint8_t k,float v){ if(v<0)v=0; g[k].burstMax=(uint32_t)v; }
+void setPlay(uint8_t k,float v){ if(v<0)v=0; g[k].fPlay=v; g[k].playSamples=(uint32_t)((uint64_t)v*SAMPLE_RATE/1000ULL); }
 
-// fast, non-blocking DAC write (never spins inside the ISR)
-static inline void dacWrite(uint16_t v){
-  if(!DAC->SYNCBUSY.bit.DATA0) DAC->DATA[0].reg = v;   // A0
-  if(!DAC->SYNCBUSY.bit.DATA1) DAC->DATA[1].reg = v;   // A1
+// one sample of generator k (0..4095); index argument, not Gen&,
+// so the Arduino IDE prototypes compile
+static inline uint16_t genSample(uint8_t k){
+  Gen &G = g[k];
+  if(G.restartReq){
+    G.pulseCtr=0; G.burstDone=0; G.burstFinished=false;
+    G.playCtr=0; G.playFinished=false; G.phaseAcc=0;   // sine starts at 0 (no click)
+    G.restartReq=false;
+  }
+  uint8_t st=G.stimulus;
+
+  // timed play for s0 / s1: after d<ms>, output silence
+  if(st<2 && G.playSamples){
+    if(G.playCtr>=G.playSamples) return 2048;
+    G.playCtr++;
+    if(G.playCtr>=G.playSamples) G.playFinished=true;
+  }
+
+  int32_t centered=0, amp=0;
+  if(st==0){
+    // linear interpolation between table points (c16 is x16)
+    uint32_t pa=G.phaseAcc+G.phaseInc; G.phaseAcc=pa;
+    uint32_t idx  = (pa>>SH)&MASK;
+    int32_t  frac = (int32_t)((pa>>(SH-12))&0x0FFF);
+    int32_t  v0   = (int32_t)sineTable[idx];
+    int32_t  v1   = (int32_t)sineTable[(idx+1)&MASK];
+    int32_t  c16  = ((v0-2048)<<4) + (((v1-v0)*frac)>>8);
+    int32_t  o    = 2048 + ((c16*G.sineAmpQ15)>>19);
+    if(o<0)o=0; if(o>4095)o=4095;
+    return (uint16_t)o;
+  }
+  uint32_t x=G.rng; x^=x<<13; x^=x>>17; x^=x<<5; G.rng=x;
+  if(st==1){
+    centered=(int32_t)(x&0x0FFF)-2048; amp=G.noiseAmpQ15;
+  } else {
+    if(G.burstMax && G.burstDone>=G.burstMax) return 2048;   // done: silent
+    uint32_t c=G.pulseCtr;
+    if(c<G.pulseOnSamples){ centered=(int32_t)(x&0x0FFF)-2048; amp=G.noiseAmpQ15; }
+    c++;
+    if(c==G.pulseOnSamples){                 // a burst just ended
+      G.burstDone++;
+      if(G.burstMax && G.burstDone>=G.burstMax) G.burstFinished=true;
+    }
+    if(c>=G.pulsePerSamples) c=0;
+    G.pulseCtr=c;
+  }
+  int32_t out=2048 + ((centered*amp)>>15);
+  if(out<0)out=0; if(out>4095)out=4095;
+  return (uint16_t)out;
 }
 
 void setupTimer(uint32_t sr){
@@ -184,71 +254,94 @@ void setupTimer(uint32_t sr){
 void TC3_Handler(){
   if(!TC3->COUNT16.INTFLAG.bit.MC0) return;
   TC3->COUNT16.INTFLAG.reg=TC_INTFLAG_MC0;
+  uint16_t v0=genSample(0);
+  uint16_t v1=genSample(1);
+  if(!DAC->SYNCBUSY.bit.DATA0) DAC->DATA[0].reg = v0;   // A0
+  if(!DAC->SYNCBUSY.bit.DATA1) DAC->DATA[1].reg = v1;   // A1
+}
 
-  int32_t centered=0, amp=0;
-  switch(stimulus){
-    case 0:
-      phaseAcc+=phaseInc;
-      centered=(int32_t)sineTable[(phaseAcc>>SH)&MASK]-2048;
-      amp=sineAmpQ15;
-      break;
-    case 1:
-      centered=(int32_t)(xs()&0x0FFF)-2048;
-      amp=noiseAmpQ15;
-      break;
-    case 2:
-      if(pulseCtr<pulseOnSamples){ centered=(int32_t)(xs()&0x0FFF)-2048; amp=noiseAmpQ15; }
-      else { centered=0; amp=0; }
-      pulseCtr++;
-      if(pulseCtr>=pulsePerSamples) pulseCtr=0;
-      break;
-  }
-  int32_t out=2048 + ((centered*amp)>>15);
-  if(out<0)out=0; if(out>4095)out=4095;
-  dacWrite((uint16_t)out);
+const char* DAC_NAME[2] = {"A0", "A1"};
+
+void printTarget(){
+  Serial.print("[");
+  if(target==3) Serial.print("A0+A1"); else Serial.print(DAC_NAME[target==1?0:1]);
+  Serial.print("] ");
 }
 
 char buf[24]; uint8_t bi=0;
 void handleLine(char* s){
   // word commands first (so "off" is not read as an 'o' command)
-  if(strcmp(s,"on")==0){ setAll(true); return; }
-  if(strcmp(s,"off")==0 || strcmp(s,"stop")==0){ setAll(false); return; }
-  if(strncmp(s,"on",2)==0 && s[2]>='1' && s[2]<='4' && s[3]==0){ setCh(s[2]-'1', true); return; }
+  if(strcmp(s,"on")==0){ for(uint8_t i=0;i<4;i++) setCh(i,true); restartGen(0); restartGen(1); return; }
+  if(strcmp(s,"off")==0 || strcmp(s,"stop")==0){ for(uint8_t i=0;i<4;i++) setCh(i,false); return; }
+  if(strncmp(s,"on",2)==0 && s[2]>='1' && s[2]<='4' && s[3]==0){
+    uint8_t i=s[2]-'1'; setCh(i,true); restartGen(CH_DAC[i]); return; }
   if(strncmp(s,"off",3)==0 && s[3]>='1' && s[3]<='4' && s[4]==0){ setCh(s[3]-'1', false); return; }
 
-  if(strcmp(s,"auto1")==0){ autoAmp=true;  setSine(maxAmpAt(fFreq)); Serial.print("auto ON, sineAmp="); Serial.println(fSine,3); return; }
-  if(strcmp(s,"auto0")==0){ autoAmp=false; Serial.println("auto OFF (no amplitude limit, watch for clipping)"); return; }
+  // target selection
+  if(strcmp(s,"t0")==0){ target=1; Serial.println("settings -> A0 (ch1, ch4)"); return; }
+  if(strcmp(s,"t1")==0){ target=2; Serial.println("settings -> A1 (ch2, ch3)"); return; }
+  if(strcmp(s,"tb")==0){ target=3; Serial.println("settings -> A0 and A1"); return; }
+
+  // auto amplitude
+  if(strcmp(s,"auto1")==0){ autoAmp=true;
+    for(uint8_t k=0;k<2;k++) if(target&(1<<k)) setSine(k, maxAmpAt(g[k].fFreq));
+    Serial.println("auto amplitude ON"); return; }
+  if(strcmp(s,"auto0")==0){ autoAmp=false; Serial.println("auto amplitude OFF"); return; }
 
   char c=s[0]; float v=atof(s+1);
-  switch(c){
-    case 's': stimulus=(uint8_t)v; pulseCtr=0; Serial.print("stimulus="); Serial.println(stimulus); break;
-    case 'f': setFreq(v);  Serial.print("freq=");     Serial.print(fFreq);
-              if(autoAmp){ Serial.print("  sineAmp="); Serial.print(fSine,3); }
-              Serial.println(); break;
-    case 'a':
-      if(autoAmp && v > maxAmpAt(fFreq)){
-        setSine(maxAmpAt(fFreq));
-        Serial.print("sineAmp capped at "); Serial.print(fSine,3); Serial.println(" (max clean for this frequency)");
-      } else { setSine(v); Serial.print("sineAmp="); Serial.println(fSine,3); }
-      break;
-    case 'n': setNoise(v); Serial.print("noiseAmp="); Serial.println(v); break;
-    case 'p': setPon(v);   Serial.print("pulseOn ms=");Serial.println(v); break;
-    case 'r': setPer(v);   Serial.print("period ms="); Serial.println(v); break;
-    case '?':
-      Serial.println("--- settings ---");
-      Serial.print("stimulus="); Serial.println(stimulus);
-      Serial.print("freq="); Serial.println(fFreq);
-      Serial.print("sineAmp="); Serial.print(fSine,3);
-      Serial.print("  auto="); Serial.print(autoAmp ? "ON" : "OFF");
-      Serial.print("  max at this freq="); Serial.println(maxAmpAt(fFreq),3);
-      Serial.print("noiseAmp="); Serial.println(fNoise);
-      Serial.print("pulseOn ms="); Serial.println(fPon);
-      Serial.print("period ms="); Serial.println(fPer);
-      for(uint8_t i=0;i<4;i++){
-        Serial.print("ch"); Serial.print(i+1); Serial.print(" "); Serial.print(CH_NAME[i]);
-        Serial.println(chOn[i] ? " ON" : " OFF");
-      }
-      break;
+  bool done=true;
+  for(uint8_t k=0;k<2;k++){
+    if(!(target&(1<<k))) continue;
+    switch(c){
+      case 's': g[k].stimulus=(uint8_t)v; restartGen(k); break;
+      case 'f': setFreq(k,v);  break;
+      case 'a': setSine(k,v);  break;
+      case 'n': setNoise(k,v); break;
+      case 'p': setPon(k,v);   break;
+      case 'r': setPer(k,v);   break;
+      case 'b': setBursts(k,v); restartGen(k); break;
+      case 'd': setPlay(k,v);   restartGen(k); break;
+      default: done=false;
+    }
+  }
+  if(done && c!='?'){
+    printTarget();
+    switch(c){
+      case 's': Serial.print("stimulus="); Serial.println((uint8_t)v); break;
+      case 'f': { uint8_t k=(target&1)?0:1;
+                Serial.print("freq="); Serial.print(g[k].fFreq);
+                if(autoAmp){ Serial.print("  sineAmp="); Serial.print(g[k].fSine,3); } }
+                Serial.println(); break;
+      case 'a': Serial.print("sineAmp="); Serial.println(v); break;
+      case 'n': Serial.print("noiseAmp="); Serial.println(v); break;
+      case 'p': Serial.print("pulseOn ms="); Serial.println(v); break;
+      case 'r': Serial.print("period ms="); Serial.println(v); break;
+      case 'b': if(v<=0) Serial.println("bursts=forever"); else { Serial.print("bursts="); Serial.println((uint32_t)v); } break;
+      case 'd': if(v<=0) Serial.println("play time=forever"); else { Serial.print("play time ms="); Serial.println(v); } break;
+    }
+    return;
+  }
+  if(c=='?'){
+    Serial.println("--- settings ---");
+    Serial.print("sample rate="); Serial.println(SAMPLE_RATE);
+    Serial.print("auto amplitude="); Serial.println(autoAmp ? "ON" : "OFF");
+    Serial.print("next settings go to: "); printTarget(); Serial.println();
+    for(uint8_t k=0;k<2;k++){
+      Serial.print("== "); Serial.print(DAC_NAME[k]);
+      Serial.println(k==0 ? " (ch1, ch4) ==" : " (ch2, ch3) ==");
+      Serial.print("stimulus="); Serial.println(g[k].stimulus);
+      Serial.print("freq="); Serial.println(g[k].fFreq);
+      Serial.print("sineAmp="); Serial.println(g[k].fSine,3);
+      Serial.print("noiseAmp="); Serial.println(g[k].fNoise);
+      Serial.print("pulseOn ms="); Serial.println(g[k].fPon);
+      Serial.print("period ms="); Serial.println(g[k].fPer);
+      Serial.print("bursts="); if(g[k].burstMax) Serial.println(g[k].burstMax); else Serial.println("forever");
+      Serial.print("play time ms (s0/s1)="); if(g[k].playSamples) Serial.println(g[k].fPlay); else Serial.println("forever");
+    }
+    for(uint8_t i=0;i<4;i++){
+      Serial.print("ch"); Serial.print(i+1); Serial.print(" "); Serial.print(CH_NAME[i]);
+      Serial.println(chOn[i] ? " ON" : " OFF");
+    }
   }
 }
 
@@ -262,10 +355,26 @@ void setup(){
   analogWrite(A0, 2048);        // let the core configure DAC0, then we write registers
   analogWrite(A1, 2048);        // same for DAC1
   Serial.begin(115200);
-  setFreq(1000); setNoise(0.3); setPon(50); setPer(500);   // setFreq also sets the sine amplitude (auto)
+  // USB serial interrupts at lower priority than the sample timer, so
+  // heavy serial traffic can never delay a sample
+#if defined(__SAMD51__)   // Grand Central M4
+  NVIC_SetPriority(USB_0_IRQn, 2);
+  NVIC_SetPriority(USB_1_IRQn, 2);
+  NVIC_SetPriority(USB_2_IRQn, 2);
+  NVIC_SetPriority(USB_3_IRQn, 2);
+#endif
+  for(uint8_t k=0;k<2;k++){
+    g[k].stimulus=0; g[k].phaseAcc=0;
+    g[k].rng = (k==0) ? 0x1234ABCD : 0x9E3779B9;   // independent noise per DAC
+    g[k].burstMax=0; g[k].burstDone=0; g[k].burstFinished=false;
+    g[k].playSamples=0; g[k].playCtr=0; g[k].playFinished=false;
+    g[k].pulseCtr=0; g[k].restartReq=false; g[k].fPlay=0;
+    g[k].burstReported=true; g[k].playReported=true;
+    setFreq(k,1000); setNoise(k,0.3); setPon(k,50); setPer(k,500);
+  }
   setupTimer(SAMPLE_RATE);
-  Serial.println("Ready. s0=sine s1=noise s2=noisePulse");
-  Serial.println("f<Hz> a<sine> n<noise> p<onMs> r<perMs> auto1/auto0 ?=show");
+  Serial.println("Ready. Two DACs: A0 -> ch1, ch4 | A1 -> ch2, ch3");
+  Serial.println("t0 / t1 / tb choose DAC, then s f a n p r b d, auto1 / auto0, ?=show");
   Serial.println("on1..on4 / off1..off4, on = all, off = all (start OFF)");
 }
 
@@ -274,6 +383,19 @@ void loop(){
     if(chOn[i] && (millis()-chOnTime[i] > MAX_ON_MS)){
       Serial.print("safety timeout ch"); Serial.println(i+1);
       setCh(i, false);
+    }
+  }
+
+  for(uint8_t k=0;k<2;k++){
+    if(g[k].burstFinished && !g[k].burstReported && !g[k].restartReq){
+      g[k].burstReported=true;
+      Serial.print("done "); Serial.print(DAC_NAME[k]); Serial.print(": ");
+      Serial.print(g[k].burstMax); Serial.println(" bursts played");
+    }
+    if(g[k].playFinished && !g[k].playReported && !g[k].restartReq){
+      g[k].playReported=true;
+      Serial.print("done "); Serial.print(DAC_NAME[k]); Serial.print(": played ");
+      Serial.print(g[k].fPlay); Serial.println(" ms");
     }
   }
 
