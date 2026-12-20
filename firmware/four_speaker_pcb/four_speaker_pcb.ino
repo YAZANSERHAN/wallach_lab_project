@@ -1,7 +1,7 @@
 /*
- * Grand Central M4 - 4 Speaker PCB (74HC4066 + 4x LM386N-1)
+ * Grand Central M4 - 4 Speaker PCB (74HC4066 + 4x LM386N-4)
  * ---------------------------------------------------------
- * Same signal engine as the tested single_speaker.ino (96 kHz,
+ * Same signal engine as the tested single_speaker.ino (now 384 kHz,
  * 1024-pt sine table, direct DAC writes). The same stimulus is
  * written to BOTH DACs; the 4066 picks which speakers hear it.
  *
@@ -17,8 +17,9 @@
  *
  * Serial (115200 baud, newline):
  *   s0 s1 s2      select stimulus (sine / noise / noise pulse)
- *   f<Hz>         sine frequency        (1..20000, default 1000)
- *   a<0..1>       sine amplitude        (default 0.5)
+ *   f<Hz>         sine frequency        (10..20000, default 1000)
+ *   a<0..1>       sine amplitude        (default: set by f, see auto)
+ *   auto1 / auto0 automatic max clean amplitude per frequency on / off (default on)
  *   n<0..1>       noise amplitude       (default 0.3)
  *   p<ms>         pulse ON  time in ms  (default 50)
  *   r<ms>         pulse period in ms    (default 500)
@@ -33,7 +34,9 @@
 
 #include <Arduino.h>
 
-const uint32_t SAMPLE_RATE = 96000;
+const uint32_t SAMPLE_RATE = 384000;
+// TC3 divides 120 MHz by an integer, so the real rate is 120 MHz / (120 MHz / SAMPLE_RATE)
+const double SAMPLE_RATE_REAL = 120000000.0 / (double)(120000000UL / SAMPLE_RATE);
 
 // ---- 74HC4066 switch control ----
 // Index 0..3 = CNTRL1..CNTRL4 (switch A, B, C, D)
@@ -130,9 +133,32 @@ static inline uint32_t xs(){ uint32_t x=rng; x^=x<<13; x^=x>>17; x^=x<<5; rng=x;
 
 float fFreq=1000,fSine=0.5,fNoise=0.3,fPon=50,fPer=500;
 
-void setFreq(float f){ if(f<1)f=1; if(f>20000)f=20000; fFreq=f;
-  phaseInc=(uint32_t)(((double)f*4294967296.0)/(double)SAMPLE_RATE+0.5); }
+// ---- default amplitude per frequency ----
+// Highest clean amplitude measured at the speaker output (scope, all four
+// volume pots at max, 384 kHz; one table fits all four channels).
+// Between two measured points the lower of the
+// two values is used, so a frequency that was not measured can never clip
+// (it may come out a little quieter). Valid only with the pots at max: if a
+// pot is moved, measure again and update this table.
+const uint8_t AMP_N = 15;
+const float ampFreq[AMP_N] = {   10,   20,   50,  100,  300,  500, 1000, 3000, 5000, 7000, 8000, 9000, 10000, 15000, 20000 };
+const float ampMax [AMP_N] = { 0.30, 0.22, 0.175, 0.17, 0.17, 0.17, 0.17, 0.21, 0.28, 0.36, 0.40, 0.45,  0.48,  0.70,  0.80 };
+bool autoAmp = true;        // f also sets the amplitude, and a is capped at this value
+
+float maxAmpAt(float f){
+  if(f <= ampFreq[0]) return ampMax[0];
+  if(f >= ampFreq[AMP_N-1]) return ampMax[AMP_N-1];
+  for(uint8_t i=1;i<AMP_N;i++){
+    if(f == ampFreq[i]) return ampMax[i];
+    if(f <  ampFreq[i]) return min(ampMax[i-1], ampMax[i]);
+  }
+  return ampMax[AMP_N-1];
+}
+
 void setSine(float a){ if(a<0)a=0; if(a>1)a=1; fSine=a; sineAmpQ15=(int32_t)(a*32768.0); }
+void setFreq(float f){ if(f<10)f=10; if(f>20000)f=20000; fFreq=f;
+  phaseInc=(uint32_t)(((double)f*4294967296.0)/SAMPLE_RATE_REAL+0.5);
+  if(autoAmp) setSine(maxAmpAt(f)); }
 void setNoise(float a){ if(a<0)a=0; if(a>1)a=1; fNoise=a; noiseAmpQ15=(int32_t)(a*32768.0); }
 void setPon(float ms){ if(ms<1)ms=1; fPon=ms; pulseOnSamples=(uint32_t)((uint64_t)ms*SAMPLE_RATE/1000ULL); }
 void setPer(float ms){ if(ms<1)ms=1; fPer=ms; pulsePerSamples=(uint32_t)((uint64_t)ms*SAMPLE_RATE/1000ULL); }
@@ -190,11 +216,21 @@ void handleLine(char* s){
   if(strncmp(s,"on",2)==0 && s[2]>='1' && s[2]<='4' && s[3]==0){ setCh(s[2]-'1', true); return; }
   if(strncmp(s,"off",3)==0 && s[3]>='1' && s[3]<='4' && s[4]==0){ setCh(s[3]-'1', false); return; }
 
+  if(strcmp(s,"auto1")==0){ autoAmp=true;  setSine(maxAmpAt(fFreq)); Serial.print("auto ON, sineAmp="); Serial.println(fSine,3); return; }
+  if(strcmp(s,"auto0")==0){ autoAmp=false; Serial.println("auto OFF (no amplitude limit, watch for clipping)"); return; }
+
   char c=s[0]; float v=atof(s+1);
   switch(c){
     case 's': stimulus=(uint8_t)v; pulseCtr=0; Serial.print("stimulus="); Serial.println(stimulus); break;
-    case 'f': setFreq(v);  Serial.print("freq=");     Serial.println(v); break;
-    case 'a': setSine(v);  Serial.print("sineAmp=");  Serial.println(v); break;
+    case 'f': setFreq(v);  Serial.print("freq=");     Serial.print(fFreq);
+              if(autoAmp){ Serial.print("  sineAmp="); Serial.print(fSine,3); }
+              Serial.println(); break;
+    case 'a':
+      if(autoAmp && v > maxAmpAt(fFreq)){
+        setSine(maxAmpAt(fFreq));
+        Serial.print("sineAmp capped at "); Serial.print(fSine,3); Serial.println(" (max clean for this frequency)");
+      } else { setSine(v); Serial.print("sineAmp="); Serial.println(fSine,3); }
+      break;
     case 'n': setNoise(v); Serial.print("noiseAmp="); Serial.println(v); break;
     case 'p': setPon(v);   Serial.print("pulseOn ms=");Serial.println(v); break;
     case 'r': setPer(v);   Serial.print("period ms="); Serial.println(v); break;
@@ -202,7 +238,9 @@ void handleLine(char* s){
       Serial.println("--- settings ---");
       Serial.print("stimulus="); Serial.println(stimulus);
       Serial.print("freq="); Serial.println(fFreq);
-      Serial.print("sineAmp="); Serial.println(fSine);
+      Serial.print("sineAmp="); Serial.print(fSine,3);
+      Serial.print("  auto="); Serial.print(autoAmp ? "ON" : "OFF");
+      Serial.print("  max at this freq="); Serial.println(maxAmpAt(fFreq),3);
       Serial.print("noiseAmp="); Serial.println(fNoise);
       Serial.print("pulseOn ms="); Serial.println(fPon);
       Serial.print("period ms="); Serial.println(fPer);
@@ -224,10 +262,10 @@ void setup(){
   analogWrite(A0, 2048);        // let the core configure DAC0, then we write registers
   analogWrite(A1, 2048);        // same for DAC1
   Serial.begin(115200);
-  setFreq(1000); setSine(0.5); setNoise(0.3); setPon(50); setPer(500);
+  setFreq(1000); setNoise(0.3); setPon(50); setPer(500);   // setFreq also sets the sine amplitude (auto)
   setupTimer(SAMPLE_RATE);
   Serial.println("Ready. s0=sine s1=noise s2=noisePulse");
-  Serial.println("f<Hz> a<sine> n<noise> p<onMs> r<perMs> ?=show");
+  Serial.println("f<Hz> a<sine> n<noise> p<onMs> r<perMs> auto1/auto0 ?=show");
   Serial.println("on1..on4 / off1..off4, on = all, off = all (start OFF)");
 }
 
