@@ -22,11 +22,11 @@ Author: Yazan Sarhan. Supervisor: Dr. Avner Wallach.
 
 | Mode | Method | Parameters |
 | --- | --- | --- |
-| Sine | DDS, phase accumulator over a 1024-point sine table | Frequency, amplitude |
-| White noise | xorshift pseudo-random generator | Amplitude |
-| Noise pulse | White noise burst of p ms, repeated every r ms | p, r, amplitude |
+| Sine | DDS, phase accumulator over a 1024-point sine table with linear interpolation | Frequency, amplitude, play time |
+| White noise | xorshift pseudo-random generator | Amplitude, play time |
+| Noise pulse | White noise burst of p ms, repeated every r ms | p, r, number of bursts, amplitude |
 
-The same stimulus is written to both DACs, and the 74HC4066 selects which speakers hear it.
+Each DAC has its own generator with its own settings, so the two speaker pairs can play different stimuli at the same time. A0 feeds channels 1 and 4, A1 feeds channels 2 and 3, and the 74HC4066 selects which speakers hear them.
 
 | Channel | Control pin | Switch | DAC | Amplifier | Connector |
 | --- | --- | --- | --- | --- | --- |
@@ -41,19 +41,30 @@ The same stimulus is written to both DACs, and the 74HC4066 selects which speake
 
 | Command | Action | Default |
 | --- | --- | --- |
+| `t0` / `t1` / `tb` | Next settings go to A0 / A1 / both | both |
 | `s0` / `s1` / `s2` | Select sine / white noise / noise pulse | `s0` |
 | `f<Hz>` | Sine frequency, 10 to 20000 Hz; also sets the highest clean amplitude for that frequency | 1000 |
-| `a<0..1>` | Sine amplitude (capped at the clean limit for the current frequency) | set by `f` |
+| `a<0..1>` | Sine amplitude (overrides the automatic value) | set by `f` |
 | `auto1` / `auto0` | Automatic amplitude per frequency on / off | on |
 | `n<0..1>` | Noise amplitude | 0.3 |
-| `p<ms>` | Pulse on time | 50 ms |
-| `r<ms>` | Pulse period | 500 ms |
-| `on1` .. `on4` | Turn one channel on | |
+| `p<ms>` | Burst length | 50 ms |
+| `r<ms>` | Burst period, from the start of one burst to the start of the next | 500 ms |
+| `b<N>` | Number of bursts in `s2`, then silence (0 = forever) | 0 |
+| `d<ms>` | Play time for `s0` / `s1`, then silence (0 = forever) | 0 |
+| `on1` .. `on4` | Turn one channel on (restarts the timing of its DAC) | |
 | `off1` .. `off4` | Turn one channel off | |
 | `on` / `off` (or `stop`) | All four channels on / off | |
-| `?` | Print current settings | |
+| `?` | Print the settings of both DACs | |
 
-Example: `s0`, `f2000`, `a0.6`, `on1` plays a 2 kHz tone from the speaker on SPKR.
+When a timed play ends, the board prints `done A0: ...` or `done A1: ...`.
+
+Example, one command per line: three noise bursts on channel 1 and a 2 second, 1 kHz tone on channel 2:
+
+```
+t0  s2  p50  r500  b3
+t1  s0  f1000  d2000
+on1  on2
+```
 
 Safety: all channels start off at power-up, and each channel turns itself off after 60 s on.
 
