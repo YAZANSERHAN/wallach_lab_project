@@ -2,7 +2,7 @@
 
 A four-channel speaker driver for fish behavior experiments in Dr. Avner Wallach's lab (Technion, Project A).
 
-An Adafruit Grand Central M4 generates the stimulus on its 12-bit DACs at 96 kHz. Each channel passes through an RC reconstruction filter, a 74HC4066 analog switch and an LM386 power amplifier to an 8 Ω speaker in one corner of a 2 × 2 m pool. Each speaker is switched on or off independently, so the researcher controls where the sound comes from.
+An Adafruit Grand Central M4 generates the stimulus on its 12-bit DACs at 384 kHz. Each channel passes through an RC reconstruction filter, a 74HC4066 analog switch and an LM386 power amplifier to an 8 Ω speaker in one corner of a 2 × 2 m pool. Each speaker is switched on or off independently, so the researcher controls where the sound comes from.
 
 Author: Yazan Sarhan. Supervisor: Dr. Avner Wallach.
 
@@ -12,7 +12,11 @@ Author: Yazan Sarhan. Supervisor: Dr. Avner Wallach.
 | --- | --- |
 | `firmware/` | Arduino sketch for the Grand Central M4 |
 | `hardware/` | Fusion Electronics schematic and board files, Gerbers, bill of materials |
-| `docs/` | Final report and final presentation (PDF), schematic and PCB images, oscilloscope measurements |
+| `docs/` | Final report, presentation and poster (PDF) |
+| `docs/images/` | Schematics and PCB layout |
+| `docs/images/scope/` | Oscilloscope captures (breadboard and PCB) |
+| `docs/images/pcb/` | Assembly and test bench photos of the PCB |
+| `docs/images/enclosure/` | Speaker box design renders, printing, finished boxes and water test |
 
 ## Stimulus modes
 
@@ -38,8 +42,9 @@ The same stimulus is written to both DACs, and the 74HC4066 selects which speake
 | Command | Action | Default |
 | --- | --- | --- |
 | `s0` / `s1` / `s2` | Select sine / white noise / noise pulse | `s0` |
-| `f<Hz>` | Sine frequency, 1 to 20000 Hz | 1000 |
-| `a<0..1>` | Sine amplitude | 0.5 |
+| `f<Hz>` | Sine frequency, 10 to 20000 Hz; also sets the highest clean amplitude for that frequency | 1000 |
+| `a<0..1>` | Sine amplitude (capped at the clean limit for the current frequency) | set by `f` |
+| `auto1` / `auto0` | Automatic amplitude per frequency on / off | on |
 | `n<0..1>` | Noise amplitude | 0.3 |
 | `p<ms>` | Pulse on time | 50 ms |
 | `r<ms>` | Pulse period | 500 ms |
@@ -59,7 +64,7 @@ Safety: all channels start off at power-up, and each channel turns itself off af
 | R1, C7 (per channel) | 1 kΩ, 47 nF | RC reconstruction filter, corner about 3.4 kHz |
 | 74HC4066 | 3.3 V supply | Analog switch per channel |
 | C1, P1 | 1 µF, 10 kΩ pot | Input coupling and level |
-| LM386N-4 | Gain 20 | Power amplifier |
+| LM386N-4 | Gain 20 | Power amplifier (5 to 18 V supply) |
 | C6 | 22 µF | Bypass on LM386 pin 7 |
 | R3, C5 | 10 Ω, 47 nF | Zobel network |
 | C4 | 220 µF | Output coupling to the speaker |
@@ -78,19 +83,31 @@ Safety: all channels start off at power-up, and each channel turns itself off af
 
 ### PCB (final board, with the RC filter)
 
-One channel, powered from the 12.7 V battery, measured at the speaker output on a Tektronix TDS 1001. All readings are clean sines with no clipping.
+Frequency sweep with all four volume pots at max, firmware at 384 kHz, measured at the speaker output. At each frequency `a` is the highest amplitude that still gives a clean sine; spot checks on the other three channels matched, so one table serves all four. These values are the firmware's default amplitude table.
 
-| Frequency | Peak-to-peak |
-| --- | --- |
-| 20 Hz | 9.04 V |
-| 1 kHz | 9.00 V |
-| 15 kHz | 6.00 V / 7.40 V (two readings) |
+| Frequency | a | Vout (peak-to-peak) | Gain (V/V) | Gain |
+| --- | --- | --- | --- | --- |
+| 10 Hz | 0.30 | 7.76 V | 8.71 | 18.8 dB |
+| 20 Hz | 0.22 | 9.25 V | 14.16 | 23.0 dB |
+| 50 Hz | 0.175 | 9.25 V | 17.80 | 25.0 dB |
+| 100 Hz | 0.17 | 9.36 V | 18.55 | 25.4 dB |
+| 300 Hz | 0.17 | 9.44 V | 18.70 | 25.4 dB |
+| 500 Hz | 0.17 | 9.36 V | 18.55 | 25.4 dB |
+| 1 kHz | 0.17 | 9.28 V | 18.39 | 25.3 dB |
+| 3 kHz | 0.21 | 9.20 V | 14.76 | 23.4 dB |
+| 5 kHz | 0.28 | 9.25 V | 11.13 | 20.9 dB |
+| 7 kHz | 0.36 | 9.36 V | 8.76 | 18.8 dB |
+| 8 kHz | 0.40 | 9.36 V | 7.88 | 17.9 dB |
+| 9 kHz | 0.45 | 9.44 V | 7.07 | 17.0 dB |
+| 10 kHz | 0.48 | 9.20 V | 6.46 | 16.2 dB |
+| 15 kHz | 0.70 | 9.25 V | 4.45 | 13.0 dB |
+| 20 kHz | 0.80 | 8.00 V | 3.37 | 10.5 dB |
 
-More frequencies will be added. Details in Section 9 of the report.
+The gain is flat at about 18.5 (25.4 dB) from 100 Hz to 1 kHz, close to the LM386 gain of 20, falls above the RC corner at about 3.4 kHz, and falls below 50 Hz because of the coupling capacitors. 10 Hz and 20 kHz are the limits of the board: higher `a` clips there. Chart: `docs/images/pcb/frequency_response.png`. Details in Section 9 of the report.
 
 ### Breadboard (before the RC filter)
 
-Single channel prototype. See `docs/images/scope/`.
+Single channel prototype. Scope captures in `docs/images/scope/` (`breadboard_*`).
 
 | Frequency | Peak-to-peak |
 | --- | --- |
